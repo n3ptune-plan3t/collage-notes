@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - "collage-notes.py"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
@@ -13,55 +15,72 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04   # older glibc = binary runs on more distros
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04,     arch: x86_64 }    # old glibc = runs on more distros
+          - { runner: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: System libs (Qt xcb/wayland runtime deps)
+      - uses: Swatinem/rust-cache@v2
+
+      - name: System libs (only libxkbcommon is needed; no GTK, no Qt)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libglib2.0-0 libdbus-1-3 libfontconfig1 libfreetype6 \
-            libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
-            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libwayland-client0 \
-            libwayland-cursor0 libwayland-egl1 libcups2
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev pkg-config
 
-      - name: Install Python deps
-        run: |
-          python -m pip install --upgrade pip
-          pip install PyQt6 pyinstaller
+      - name: Build
+        run: cargo build --release
 
-      - name: Build binary
+      - name: Smoke test (headless export, no compositor needed)
         run: |
-          pyinstaller --onefile --noconfirm --name collage-notes \
-            --exclude-module PySide6 \
-            --exclude-module PyQt6.QtMultimedia \
-            --exclude-module PyQt6.QtMultimediaWidgets \
-            --exclude-module PyQt6.QtTextToSpeech \
-            --exclude-module PyQt6.QtSpatialAudio \
-            --exclude-module PyQt6.QtNfc \
-            --exclude-module PyQt6.QtSql \
-            --exclude-module PyQt6.QtQml \
-            --exclude-module PyQt6.QtQuick \
-            --exclude-module PyQt6.QtWebSockets \
-            --exclude-module PyQt6.QtWebChannel \
-            --exclude-module PyQt6.QtBluetooth \
-            --exclude-module PyQt6.QtSensors \
-            --exclude-module PyQt6.QtSerialPort \
-            collage-notes.py
-          strip dist/collage-notes || true
+          python3 - <<'PY'
+          import struct, zlib
+          def png(path, w, h, rgb):
+              raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+              def chunk(t, d):
+                  c = struct.pack(">I", len(d)) + t + d
+                  return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                                     + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+          png("a.png", 800, 600, (200, 80, 80)); png("b.png", 600, 900, (80, 160, 90))
+          PY
+          ./target/release/collage-notes a.png b.png --pdf smoke.pdf
+          head -c 5 smoke.pdf | grep -q '%PDF-'
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/collage-notes dist/collage-notes
           cd dist
-          tar czf collage-notes-linux-x86_64.tar.gz collage-notes
-          sha256sum collage-notes collage-notes-linux-x86_64.tar.gz > SHA256SUMS
+          tar czf collage-notes-linux-${{ matrix.arch }}.tar.gz collage-notes
+          mv collage-notes collage-notes-linux-${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collage-notes-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS
 
       - name: Compute auto tag
         id: tag
-        run: echo "tag=v1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+        run: echo "tag=v2.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
       - name: Create tag & release
         uses: softprops/action-gh-release@v2
@@ -70,7 +89,4 @@ jobs:
           name: collage-notes ${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
-          files: |
-            dist/collage-notes
-            dist/collage-notes-linux-x86_64.tar.gz
-            dist/SHA256SUMS
+          files: dist/*
